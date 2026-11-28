@@ -15,8 +15,8 @@ The included `.cargo/config.toml` statically links the MSVC runtime on Windows, 
 
 | Program | Required? | Used for |
 |---|---|---|
-| [`ffmpeg`](https://ffmpeg.org/download.html) | Optional, except for the YouTube downloader | Exporting FLAC, OGG, M4A, Opus and AIFF; converting YouTube audio to MP3 and embedding thumbnails |
-| [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) | Only for the YouTube / YouTube Music downloader | Listing playlists and downloading tracks |
+| [`ffmpeg`](https://ffmpeg.org/download.html) | For YouTube Downloader | Exporting FLAC, OGG, M4A, Opus and AIFF; converting YouTube audio to MP3 and embedding thumbnails |
+| [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) | Only for the YouTube / YouTube Music Downloader | Listing playlists and downloading tracks |
 
 The app looks for `ffmpeg` and `yt-dlp` (`.exe` on Windows) in the same folder as the program first, then on `PATH`.
 
