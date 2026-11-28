@@ -7,11 +7,11 @@ use rodio::buffer::SamplesBuffer;
 use rodio::{OutputStream, OutputStreamHandle, Sink};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
@@ -233,12 +233,38 @@ fn make_specs(total: usize, sample_rate: u32, len_secs: f32, n: usize) -> Vec<Cl
 }
 
 /// Render a clip from decoded audio with linear fade in/out.
-fn build_clip(audio: &Audio, spec: ClipSpec, fade_secs: f32) -> Clip {
+/// Target loudness for "Normalize volume" (RMS, dBFS) and the peak ceiling (dBFS).
+const NORMALIZE_RMS_DB: f32 = -16.0;
+const NORMALIZE_PEAK_DB: f32 = -1.0;
+
+/// Scale `samples` so their RMS level hits the target, without letting the peak clip.
+fn normalize_samples(samples: &mut [f32]) {
+    if samples.is_empty() {
+        return;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    if rms < 1e-5 || peak < 1e-5 {
+        return; // silence
+    }
+    let want = 10f32.powf(NORMALIZE_RMS_DB / 20.0) / rms;
+    let ceiling = 10f32.powf(NORMALIZE_PEAK_DB / 20.0) / peak;
+    let gain = want.min(ceiling);
+    for s in samples.iter_mut() {
+        *s *= gain;
+    }
+}
+
+fn build_clip(audio: &Audio, spec: ClipSpec, fade_secs: f32, normalize: bool) -> Clip {
     let ch = audio.channels;
     let total = audio.frames();
     let seg = spec.seg.min(total).max(1);
     let start = spec.start.min(total - seg);
     let mut samples = audio.samples[start * ch..(start + seg) * ch].to_vec();
+    if normalize {
+        normalize_samples(&mut samples);
+    }
 
     let fade = ((fade_secs * audio.sample_rate as f32) as usize).min(seg / 2);
     if fade > 0 {
@@ -410,6 +436,179 @@ fn ytdlp_path() -> PathBuf {
         }
     }
     PathBuf::from(name)
+}
+
+/// A yt-dlp command with piped output, UTF-8 forced and no console window on Windows.
+fn ytdlp_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new(ytdlp_path());
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+fn ytdlp_spawn_err(e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        "yt-dlp not found. Install it (e.g. `winget install yt-dlp`) and make sure it is on PATH, or put yt-dlp.exe next to this program. ffmpeg is needed too".into()
+    } else {
+        format!("yt-dlp: {e}")
+    }
+}
+
+fn first_ytdlp_error(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("ERROR"))
+        .map(String::from)
+}
+
+/// One entry of a remote playlist.
+#[derive(Clone)]
+struct RemoteTrack {
+    id: String,
+    title: String,
+    duration: String,
+    selected: bool,
+}
+
+/// List a video / playlist / album without downloading anything.
+fn fetch_playlist(url: &str) -> Result<(String, Vec<RemoteTrack>), String> {
+    let out = ytdlp_command()
+        .args([
+            "--flat-playlist",
+            "--yes-playlist",
+            "--ignore-errors",
+            "--no-warnings",
+            "--print",
+            "%(id)s\t%(title)s\t%(duration_string)s\t%(playlist_title)s",
+            "--",
+        ])
+        .arg(url)
+        .output()
+        .map_err(ytdlp_spawn_err)?;
+
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let field = |s: Option<&str>| -> String {
+        let s = s.unwrap_or("").trim();
+        if s == "NA" {
+            String::new()
+        } else {
+            s.to_string()
+        }
+    };
+    let mut tracks = Vec::new();
+    let mut list_title = String::new();
+    for line in text.lines() {
+        let mut f = line.split('\t');
+        let id = field(f.next());
+        if id.is_empty() {
+            continue;
+        }
+        let title = field(f.next());
+        let duration = field(f.next());
+        let pl = field(f.next());
+        if list_title.is_empty() {
+            list_title = pl;
+        }
+        tracks.push(RemoteTrack {
+            title: if title.is_empty() { id.clone() } else { title },
+            id,
+            duration,
+            selected: true,
+        });
+    }
+    if tracks.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        return Err(first_ytdlp_error(&err).unwrap_or_else(|| "No tracks found at that link".into()));
+    }
+    Ok((list_title, tracks))
+}
+
+/// Download one video as MP3. `Ok(None)` means it was stopped.
+fn download_one(id: &str, dir: &Path, stop: &AtomicBool) -> Result<Option<PathBuf>, String> {
+    let mut cmd = ytdlp_command();
+    cmd.args([
+        "-x",
+        "--audio-format",
+        "mp3",
+        "--audio-quality",
+        "2",
+        "--embed-metadata",
+        "--embed-thumbnail",
+        "--convert-thumbnails",
+        "jpg",
+        "--no-warnings",
+        "--windows-filenames",
+        "--no-playlist",
+        "-f",
+        "bestaudio/best",
+        "--concurrent-fragments",
+        "4",
+        "--http-chunk-size",
+        "10M",
+        "--no-mtime",
+        "--no-simulate",
+        "--print",
+        "after_move:filepath",
+        "-o",
+        "%(title).150B [%(id)s].%(ext)s",
+    ])
+    .arg("-P")
+    .arg(dir);
+    let ff = ffmpeg_path();
+    if ff.is_file() {
+        cmd.arg("--ffmpeg-location").arg(&ff);
+    }
+    cmd.arg("--")
+        .arg(format!("https://www.youtube.com/watch?v={id}"));
+
+    let mut child = cmd.spawn().map_err(ytdlp_spawn_err)?;
+    let so = child.stdout.take();
+    let se = child.stderr.take();
+    let h_out = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = so {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let h_err = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = se {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let out = String::from_utf8_lossy(&h_out.join().unwrap_or_default()).to_string();
+    let err = String::from_utf8_lossy(&h_err.join().unwrap_or_default()).to_string();
+    let file = out
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|l| !l.is_empty() && Path::new(l).is_file());
+    match file {
+        Some(f) => Ok(Some(PathBuf::from(f))),
+        None => Err(first_ytdlp_error(&err).unwrap_or_else(|| "download failed".into())),
+    }
 }
 
 /// Encode via ffmpeg: write a temporary WAV, convert it, delete the WAV.
@@ -682,6 +881,7 @@ fn export_entry(
     path: &Path,
     specs: &[ClipSpec],
     fade: f32,
+    normalize: bool,
     dir: &Path,
     format: Format,
     site: bool,
@@ -704,7 +904,7 @@ fn export_entry(
     let mut items = Vec::new();
     let mut warn: Option<String> = None;
     for (k, spec) in specs.iter().enumerate() {
-        let clip = build_clip(&audio, *spec, fade);
+        let clip = build_clip(&audio, *spec, fade, normalize);
         let base = if site {
             // File name is just the song title; the artist lives in the ID3 tag
             // and playlist.json.
@@ -765,8 +965,11 @@ enum Msg {
     },
     PlaylistOk(usize),
     PlaylistErr(String),
-    Downloaded(PathBuf),
-    DownloadErr(String),
+    TrackStart(String),
+    TrackDone {
+        path: Option<PathBuf>,
+        err: Option<String>,
+    },
     Finished,
 }
 
@@ -866,16 +1069,33 @@ impl Player {
     }
 }
 
+/// State of the YouTube downloader popup.
+#[derive(Default)]
+struct DlPopup {
+    open: bool,
+    url: String,
+    fetching: bool,
+    fetch_rx: Option<Receiver<Result<(String, Vec<RemoteTrack>), String>>>,
+    playlist_title: String,
+    tracks: Vec<RemoteTrack>,
+    from: usize,
+    to: usize,
+    error: Option<String>,
+    current: String,
+    workers: usize,
+}
+
 struct App {
     entries: Vec<Entry>,
     seg_len: f32,
     fade: f32,
+    normalize: bool,
     clips_per_file: usize,
     out_format: Format,
     site_format: bool,
     export_site: bool,
-    url_input: String,
-    dl_playlist: bool,
+    dl: DlPopup,
+    dl_stop: Arc<AtomicBool>,
     pending_auto_cut: bool,
     ok_count: usize,
     playlist_count: Option<usize>,
@@ -901,12 +1121,16 @@ impl Default for App {
             entries: Vec::new(),
             seg_len: DEFAULT_LEN_SECS,
             fade: DEFAULT_FADE_SECS,
+            normalize: false,
             clips_per_file: 1,
             out_format: Format::Mp3,
             site_format: true,
             export_site: false,
-            url_input: String::new(),
-            dl_playlist: true,
+            dl: DlPopup {
+                workers: 4,
+                ..DlPopup::default()
+            },
+            dl_stop: Arc::new(AtomicBool::new(false)),
             pending_auto_cut: false,
             ok_count: 0,
             playlist_count: None,
@@ -1045,25 +1269,75 @@ impl App {
         });
     }
 
-    /// Download YouTube / YouTube Music links (songs or playlists) as MP3 with yt-dlp.
-    /// Each finished file is added to the list; when all are done they are cut automatically.
-    fn spawn_download(&mut self, ctx: &egui::Context) {
-        let urls: Vec<String> = self
-            .url_input
+    /// Read the track list of the link in the popup (no download yet).
+    fn spawn_fetch(&mut self, ctx: &egui::Context) {
+        let url = self
+            .dl
+            .url
             .split_whitespace()
-            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-            .map(String::from)
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.dl.error = Some("Paste a YouTube / YouTube Music link (https://…) first.".into());
+            return;
+        }
+        self.dl.error = None;
+        self.dl.tracks.clear();
+        self.dl.playlist_title.clear();
+        self.dl.fetching = true;
+        let (tx, rx) = mpsc::channel();
+        self.dl.fetch_rx = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(fetch_playlist(&url));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_fetch(&mut self) {
+        let res = match &self.dl.fetch_rx {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        if let Ok(res) = res {
+            self.dl.fetch_rx = None;
+            self.dl.fetching = false;
+            match res {
+                Ok((title, tracks)) => {
+                    self.dl.from = 1;
+                    self.dl.to = tracks.len();
+                    self.dl.playlist_title = title;
+                    self.dl.tracks = tracks;
+                }
+                Err(e) => self.dl.error = Some(e),
+            }
+        }
+    }
+
+    /// Download the selected tracks one by one (stoppable); cutting starts when done.
+    fn spawn_download(&mut self, ctx: &egui::Context) {
+        let picked: Vec<RemoteTrack> = self
+            .dl
+            .tracks
+            .iter()
+            .filter(|t| t.selected)
+            .cloned()
             .collect();
-        if urls.is_empty() {
-            self.status = "Paste one or more YouTube / YouTube Music links (https://…) first.".into();
+        if picked.is_empty() {
+            self.dl.error = Some("Select at least one track.".into());
             return;
         }
         self.stop();
         let dir = std::env::temp_dir().join("mp3clipper_downloads");
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.status = format!("Cannot create download folder: {e}");
+            self.dl.error = Some(format!("Cannot create download folder: {e}"));
             return;
         }
+        self.dl.error = None;
+        self.dl.current.clear();
+        self.dl_stop.store(false, Ordering::Relaxed);
+        let stop = self.dl_stop.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.job_errors.clear();
@@ -1071,101 +1345,360 @@ impl App {
         self.busy = Some(Busy {
             kind: JobKind::Download,
             done: 0,
-            total: 0,
+            total: picked.len(),
         });
-        self.status = "Downloading…".into();
-        let playlist = self.dl_playlist;
+        self.status = format!("Downloading {} track(s)…", picked.len());
         let ctx = ctx.clone();
+        let workers = self.dl.workers.clamp(1, 8).min(picked.len());
         thread::spawn(move || {
-            let mut cmd = std::process::Command::new(ytdlp_path());
-            cmd.args([
-                "-x",
-                "--audio-format",
-                "mp3",
-                "--audio-quality",
-                "0",
-                "--embed-metadata",
-                "--embed-thumbnail",
-                "--convert-thumbnails",
-                "jpg",
-                "--ignore-errors",
-                "--no-warnings",
-                "--windows-filenames",
-                "--no-simulate",
-                "--print",
-                "after_move:filepath",
-                "-o",
-                "%(title).150B [%(id)s].%(ext)s",
-            ])
-            .arg("-P")
-            .arg(&dir)
-            .arg(if playlist { "--yes-playlist" } else { "--no-playlist" });
-            let ff = ffmpeg_path();
-            if ff.is_file() {
-                cmd.arg("--ffmpeg-location").arg(&ff);
-            }
-            cmd.arg("--").args(&urls);
-            cmd.env("PYTHONUTF8", "1")
-                .env("PYTHONIOENCODING", "utf-8")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-
-            match cmd.spawn() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let _ = tx.send(Msg::DownloadErr(
-                        "yt-dlp not found. Install it (e.g. `winget install yt-dlp`) and make sure it is on PATH, or put yt-dlp.exe next to this program. ffmpeg is needed too".into(),
-                    ));
-                }
-                Err(e) => {
-                    let _ = tx.send(Msg::DownloadErr(format!("yt-dlp: {e}")));
-                }
-                Ok(mut child) => {
-                    let stderr = child.stderr.take();
-                    let err_thread = thread::spawn(move || {
-                        let mut buf = Vec::new();
-                        if let Some(mut e) = stderr {
-                            let _ = e.read_to_end(&mut buf);
+            // Several tracks download at once; each worker takes the next track in the list.
+            let next = AtomicUsize::new(0);
+            thread::scope(|sc| {
+                for _ in 0..workers {
+                    let tx = tx.clone();
+                    let ctx = ctx.clone();
+                    let (picked, dir, stop, next) = (&picked, &dir, &stop, &next);
+                    sc.spawn(move || loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
                         }
-                        String::from_utf8_lossy(&buf).to_string()
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(t) = picked.get(i) else {
+                            break;
+                        };
+                        let _ = tx.send(Msg::TrackStart(t.title.clone()));
+                        ctx.request_repaint();
+                        match download_one(&t.id, dir, stop) {
+                            Ok(Some(path)) => {
+                                let _ = tx.send(Msg::TrackDone {
+                                    path: Some(path),
+                                    err: None,
+                                });
+                            }
+                            Ok(None) => break, // stopped
+                            Err(e) => {
+                                let _ = tx.send(Msg::TrackDone {
+                                    path: None,
+                                    err: Some(format!("{}: {e}", t.title)),
+                                });
+                            }
+                        }
+                        ctx.request_repaint();
                     });
-                    if let Some(out) = child.stdout.take() {
-                        for line in BufReader::new(out).split(b'\n').flatten() {
-                            let line = String::from_utf8_lossy(&line).trim().to_string();
-                            if line.is_empty() {
-                                continue;
-                            }
-                            let p = PathBuf::from(&line);
-                            if p.is_file() {
-                                let _ = tx.send(Msg::Downloaded(p));
-                                ctx.request_repaint();
-                            }
-                        }
-                    }
-                    let _ = child.wait();
-                    let err_text = err_thread.join().unwrap_or_default();
-                    let errs: Vec<&str> = err_text
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| l.starts_with("ERROR"))
-                        .collect();
-                    if !errs.is_empty() {
-                        let mut msg = errs.iter().take(3).cloned().collect::<Vec<_>>().join(" | ");
-                        if errs.len() > 3 {
-                            msg.push_str(&format!(" (+{} more)", errs.len() - 3));
-                        }
-                        let _ = tx.send(Msg::DownloadErr(msg));
-                    }
                 }
-            }
+            });
             let _ = tx.send(Msg::Finished);
             ctx.request_repaint();
         });
+    }
+
+    /// The YouTube Downloader popup.
+    fn dl_window(&mut self, ctx: &egui::Context) {
+        if !self.dl.open {
+            return;
+        }
+        let downloading = matches!(self.busy.as_ref().map(|b| b.kind), Some(JobKind::Download));
+        let busy_any = self.busy.is_some();
+        let (done, total) = self
+            .busy
+            .as_ref()
+            .map(|b| (b.done, b.total))
+            .unwrap_or((0, 0));
+        let mut open = true;
+        let mut do_fetch = false;
+        let mut do_download = false;
+        let mut do_stop = false;
+
+        let frame = egui::Frame::window(&ctx.style())
+            .fill(CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .rounding(Rounding::same(14.0))
+            .inner_margin(Margin::same(18.0));
+
+        egui::Window::new("YouTube Downloader")
+            .title_bar(false)
+            .frame(frame)
+            .collapsible(false)
+            .resizable(true)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
+            .default_size([640.0, 600.0])
+            .min_width(500.0)
+            .show(ctx, |ui| {
+                let dl = &mut self.dl;
+
+                // ── Header ──
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("YouTube Downloader")
+                                .size(22.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.label(
+                            RichText::new("Songs, albums and playlists from YouTube or YouTube Music")
+                                .color(TEXT_DIM),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        if ui.add(small_button("✕")).on_hover_text("Close").clicked() {
+                            open = false;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
+                // ── Link + load ──
+                ui.add_enabled_ui(!busy_any && !dl.fetching, |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut dl.url)
+                                .hint_text("Paste a link…")
+                                .desired_width((ui.available_width() - 130.0).max(100.0)),
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui
+                            .add_sized([120.0, 34.0], big_button("Load tracks", ACCENT))
+                            .clicked()
+                            || enter
+                        {
+                            do_fetch = true;
+                        }
+                    });
+                });
+
+                if dl.fetching {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Reading playlist…").color(TEXT_DIM));
+                    });
+                }
+                if let Some(e) = &dl.error {
+                    ui.colored_label(Color32::from_rgb(255, 125, 125), e.as_str());
+                }
+                if dl.tracks.is_empty() && !dl.fetching && dl.error.is_none() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("🎶").size(36.0));
+                        ui.label(RichText::new("No tracks loaded yet").strong());
+                        ui.label(
+                            RichText::new("Paste a link above and click “Load tracks”.")
+                                .color(TEXT_DIM),
+                        );
+                    });
+                    ui.add_space(24.0);
+                }
+
+                if !dl.tracks.is_empty() {
+                    ui.add_space(6.0);
+                    let n = dl.tracks.len();
+                    let picked = dl.tracks.iter().filter(|t| t.selected).count();
+
+                    // ── Playlist title ──
+                    ui.horizontal(|ui| {
+                        let title = if dl.playlist_title.is_empty() {
+                            "Tracks".to_string()
+                        } else {
+                            dl.playlist_title.clone()
+                        };
+                        ui.label(RichText::new(title).strong().size(17.0));
+                        ui.label(
+                            RichText::new(format!(" {n} "))
+                                .color(Color32::WHITE)
+                                .background_color(ACCENT)
+                                .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{picked} selected")).color(TEXT_DIM));
+                        });
+                    });
+
+                    // ── Range ──
+                    let mut c_from = false;
+                    let mut c_to = false;
+                    let mut all = false;
+                    let mut none = false;
+                    egui::Frame::none()
+                        .fill(BG_DARK)
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add_enabled_ui(!busy_any, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Download track");
+                                    c_from = ui
+                                        .add(egui::DragValue::new(&mut dl.from).range(1..=n))
+                                        .changed();
+                                    ui.label("to track");
+                                    c_to = ui
+                                        .add(egui::DragValue::new(&mut dl.to).range(1..=n))
+                                        .changed();
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            none = ui.add(small_button("None")).clicked();
+                                            all = ui.add(small_button("All")).clicked();
+                                        },
+                                    );
+                                });
+                            });
+                        });
+                    if all {
+                        dl.from = 1;
+                        dl.to = n;
+                        c_from = true;
+                    }
+                    if c_from && dl.from > dl.to {
+                        dl.to = dl.from;
+                    }
+                    if c_to && dl.to < dl.from {
+                        dl.from = dl.to;
+                    }
+                    if c_from || c_to {
+                        let (a, b) = (dl.from, dl.to);
+                        for (i, t) in dl.tracks.iter_mut().enumerate() {
+                            t.selected = i + 1 >= a && i + 1 <= b;
+                        }
+                    }
+                    if none {
+                        for t in dl.tracks.iter_mut() {
+                            t.selected = false;
+                        }
+                    }
+
+                    // ── Track list ──
+                    let footer_h = if downloading { 135.0 } else { 100.0 };
+                    let list_h = (ui.available_height() - footer_h).max(120.0);
+                    egui::Frame::none()
+                        .fill(BG_DARK)
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add_enabled_ui(!busy_any, |ui| {
+                                        for (i, t) in dl.tracks.iter_mut().enumerate() {
+                                            let fill = if t.selected {
+                                                ACCENT.gamma_multiply(0.16)
+                                            } else if i % 2 == 0 {
+                                                Color32::TRANSPARENT
+                                            } else {
+                                                Color32::from_white_alpha(4)
+                                            };
+                                            egui::Frame::none()
+                                                .fill(fill)
+                                                .rounding(Rounding::same(6.0))
+                                                .inner_margin(Margin::symmetric(8.0, 3.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.checkbox(&mut t.selected, "");
+                                                        ui.label(
+                                                            RichText::new(format!("{:>3}", i + 1))
+                                                                .monospace()
+                                                                .color(TEXT_DIM),
+                                                        );
+                                                        ui.scope(|ui| {
+                                                            ui.set_max_width(
+                                                                (ui.available_width() - 70.0)
+                                                                    .max(40.0),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(RichText::new(
+                                                                    &t.title,
+                                                                ))
+                                                                .truncate(),
+                                                            );
+                                                        });
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(&t.duration)
+                                                                        .monospace()
+                                                                        .color(TEXT_DIM),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                        }
+                                    });
+                                });
+                        });
+
+                    // ── Footer: download / progress + stop ──
+                    ui.add_space(8.0);
+                    if downloading {
+                        let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .fill(ACCENT)
+                                .animate(true)
+                                .text(format!("{done}/{total}")),
+                        );
+                        if !dl.current.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Downloading: {}", dl.current))
+                                        .color(TEXT_DIM),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        let w = ui.available_width();
+                        if ui
+                            .add_sized(
+                                [w, 36.0],
+                                big_button("⏹  Stop", Color32::from_rgb(200, 70, 80)),
+                            )
+                            .clicked()
+                        {
+                            do_stop = true;
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("Parallel downloads");
+                            ui.add(egui::DragValue::new(&mut dl.workers).range(1..=8));
+                            ui.label(
+                                RichText::new("more is faster; too many can get rate-limited")
+                                    .small()
+                                    .color(TEXT_DIM),
+                            );
+                        });
+                        let w = ui.available_width();
+                        let label = format!("⬇  Download {picked} track(s) & cut");
+                        if ui
+                            .add_enabled_ui(picked > 0 && !busy_any, |ui| {
+                                ui.add_sized([w, 38.0], big_button(&label, ACCENT))
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            do_download = true;
+                        }
+                    }
+                }
+            });
+
+        self.dl.open = open;
+        if do_fetch {
+            self.spawn_fetch(ctx);
+        }
+        if do_download {
+            self.spawn_download(ctx);
+        }
+        if do_stop {
+            self.dl_stop.store(true, Ordering::Relaxed);
+        }
     }
 
     fn spawn_export(&mut self, ctx: &egui::Context) {
@@ -1194,6 +1727,7 @@ impl App {
             total: jobs.len(),
         });
         let fade = self.fade;
+        let normalize = self.normalize;
         let site = self.site_format;
         let format = if site { Format::Mp3 } else { self.out_format }; // site formatting is always MP3
         self.export_site = site;
@@ -1222,7 +1756,7 @@ impl App {
                         let Some((path, specs)) = jobs.get(i) else {
                             break;
                         };
-                        let err = match export_entry(path, specs, fade, dir, format, site, used) {
+                        let err = match export_entry(path, specs, fade, normalize, dir, format, site, used) {
                             Ok((mut v, warn)) => {
                                 items.lock().unwrap().append(&mut v);
                                 warn.map(|w| format!("saved, but {w}"))
@@ -1290,15 +1824,19 @@ impl App {
                         None => self.ok_count += 1,
                     }
                 }
-                Msg::Downloaded(p) => {
+                Msg::TrackStart(name) => self.dl.current = name,
+                Msg::TrackDone { path, err } => {
                     if let Some(b) = &mut self.busy {
                         b.done += 1;
                     }
-                    self.ok_count += 1;
-                    self.add_paths(vec![p]);
-                    self.status = format!("Downloaded {} track(s)…", self.ok_count);
+                    if let Some(p) = path {
+                        self.ok_count += 1;
+                        self.add_paths(vec![p]);
+                    }
+                    if let Some(e) = err {
+                        self.job_errors.push(e);
+                    }
                 }
-                Msg::DownloadErr(e) => self.job_errors.push(e),
                 Msg::PlaylistOk(n) => self.playlist_count = Some(n),
                 Msg::PlaylistErr(e) => self.job_errors.push(e),
                 Msg::Finished => {
@@ -1332,7 +1870,13 @@ impl App {
                             if self.ok_count > 0 {
                                 self.pending_auto_cut = true;
                             }
-                            format!("Downloaded {} track(s).", self.ok_count)
+                            self.dl.current.clear();
+                            let stopped = self.dl_stop.load(Ordering::Relaxed);
+                            format!(
+                                "Downloaded {} track(s){}.",
+                                self.ok_count,
+                                if stopped { " (stopped)" } else { "" }
+                            )
                         }
                         None => String::new(),
                     };
@@ -1365,7 +1909,7 @@ impl App {
                 return;
             }
         };
-        let clip = build_clip(&audio, spec, self.fade);
+        let clip = build_clip(&audio, spec, self.fade, self.normalize);
         let len = clip.samples.len() as f32 / (clip.channels as f32 * clip.sample_rate as f32);
         let (stream, handle) = match OutputStream::try_default() {
             Ok(v) => v,
@@ -1677,6 +2221,7 @@ fn song_card<R>(
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_messages();
+        self.poll_fetch();
         self.poll_covers(ctx);
 
         // Keep the play bar moving while a clip is playing.
@@ -1709,7 +2254,7 @@ impl eframe::App for App {
         let mut do_clear = false;
         let mut do_cut = false;
         let mut do_export = false;
-        let mut do_download = false;
+        let mut do_open_dl = false;
         let mut action: Option<Action> = None;
         let mut paction: Option<PlayerAction> = None;
 
@@ -1851,6 +2396,8 @@ impl eframe::App for App {
 
                         ui.add_space(4.0);
                         ui.separator();
+                        ui.checkbox(&mut self.normalize, "Normalize volume")
+                            .on_hover_text("Evens out loudness across clips (about -16 dB RMS, peaks kept below -1 dB). Applies to previews and exports.");
                         ui.checkbox(&mut self.site_format, "Furrest.net Formatting");
                         if !self.site_format {
                             ui.horizontal(|ui| {
@@ -1868,23 +2415,6 @@ impl eframe::App for App {
                     });
 
                     ui.add_space(4.0);
-                    card(ui, BORDER, |ui| {
-                        ui.label(RichText::new("YouTube / YouTube Music").strong());
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.url_input)
-                                .hint_text("Paste song or playlist links (one per line)…")
-                                .desired_rows(2)
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.checkbox(&mut self.dl_playlist, "Download whole playlist");
-                        let bw = ui.available_width();
-                        if ui
-                            .add_sized([bw, 34.0], big_button("⬇  Download & cut", ACCENT))
-                            .clicked()
-                        {
-                            do_download = true;
-                        }
-                    });
                     ui.add_space(4.0);
                     let w = ui.available_width();
                     if ui
@@ -1906,6 +2436,20 @@ impl eframe::App for App {
                         do_export = true;
                     }
                 });
+
+                // Stays clickable while a job runs, so the popup (and its Stop button) can be reopened.
+                {
+                    let w = ui.available_width();
+                    if ui
+                        .add_sized(
+                            [w, 38.0],
+                            big_button("YouTube Downloader", Color32::from_rgb(200, 60, 70)),
+                        )
+                        .clicked()
+                    {
+                        do_open_dl = true;
+                    }
+                }
 
                 if let Some(b) = &self.busy {
                     let label = match b.kind {
@@ -2091,9 +2635,10 @@ impl eframe::App for App {
         if do_export {
             self.spawn_export(ctx);
         }
-        if do_download {
-            self.spawn_download(ctx);
+        if do_open_dl {
+            self.dl.open = true;
         }
+        self.dl_window(ctx);
         if self.pending_auto_cut && self.busy.is_none() {
             self.pending_auto_cut = false;
             self.spawn_cut(ctx, true);
