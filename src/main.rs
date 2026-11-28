@@ -1415,15 +1415,20 @@ impl App {
             .rounding(Rounding::same(14.0))
             .inner_margin(Margin::same(18.0));
 
+        // Fixed size that always fits inside the app window (the frame adds ~36 px of margin).
+        let screen = ctx.screen_rect();
+        let win_size = egui::vec2(
+            (screen.width() - 80.0).clamp(380.0, 640.0),
+            (screen.height() - 90.0).clamp(300.0, 620.0),
+        );
+
         egui::Window::new("YouTube Downloader")
             .title_bar(false)
             .frame(frame)
             .collapsible(false)
-            .resizable(true)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.screen_rect().center())
-            .default_size([640.0, 600.0])
-            .min_width(500.0)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size(win_size)
             .show(ctx, |ui| {
                 let dl = &mut self.dl;
 
