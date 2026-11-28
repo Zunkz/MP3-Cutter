@@ -7,6 +7,7 @@ use rodio::buffer::SamplesBuffer;
 use rodio::{OutputStream, OutputStreamHandle, Sink};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -397,6 +398,20 @@ fn ffmpeg_path() -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Use yt-dlp(.exe) sitting next to this program if present, otherwise the one on PATH.
+fn ytdlp_path() -> PathBuf {
+    let name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let local = dir.join(name);
+            if local.is_file() {
+                return local;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
 /// Encode via ffmpeg: write a temporary WAV, convert it, delete the WAV.
 fn save_ffmpeg(path: &Path, clip: &Clip, format: Format) -> Result<(), String> {
     let tmp = std::env::temp_dir().join(format!(
@@ -577,10 +592,15 @@ fn read_meta(path: &Path) -> (String, Option<String>) {
         .unwrap_or_else(|| "clip".into());
     let (file_title, file_artist) = parse_filename_meta(&stem);
 
-    (
-        tag_title.unwrap_or(file_title),
-        tag_artist.or(file_artist),
-    )
+    match (tag_title, tag_artist) {
+        (Some(t), Some(a)) => (t, Some(a)),
+        // Downloaded tracks often carry "Artist - Title" as the whole title tag.
+        (Some(t), None) => {
+            let (pt, pa) = parse_filename_meta(&t);
+            (pt, pa.or(file_artist))
+        }
+        (None, a) => (file_title, a.or(file_artist)),
+    }
 }
 
 const AUDIO_EXTS: [&str; 6] = ["mp3", "ogg", "m4a", "wav", "opus", "aac"];
@@ -745,6 +765,8 @@ enum Msg {
     },
     PlaylistOk(usize),
     PlaylistErr(String),
+    Downloaded(PathBuf),
+    DownloadErr(String),
     Finished,
 }
 
@@ -752,6 +774,7 @@ enum Msg {
 enum JobKind {
     Cut,
     Export,
+    Download,
 }
 
 struct Busy {
@@ -851,6 +874,9 @@ struct App {
     out_format: Format,
     site_format: bool,
     export_site: bool,
+    url_input: String,
+    dl_playlist: bool,
+    pending_auto_cut: bool,
     ok_count: usize,
     playlist_count: Option<usize>,
     status: String,
@@ -879,6 +905,9 @@ impl Default for App {
             out_format: Format::Mp3,
             site_format: true,
             export_site: false,
+            url_input: String::new(),
+            dl_playlist: true,
+            pending_auto_cut: false,
             ok_count: 0,
             playlist_count: None,
             status: "Add one or more MP3 files (or drag them onto the window).".into(),
@@ -957,12 +986,13 @@ impl App {
         }
     }
 
-    fn spawn_cut(&mut self, ctx: &egui::Context) {
+    fn spawn_cut(&mut self, ctx: &egui::Context, only_new: bool) {
         self.stop();
         let jobs: Vec<(usize, PathBuf)> = self
             .entries
             .iter()
             .enumerate()
+            .filter(|(_, e)| !only_new || e.clips.is_empty())
             .map(|(i, e)| (i, e.path.clone()))
             .collect();
         if jobs.is_empty() {
@@ -1010,6 +1040,129 @@ impl App {
                     });
                 }
             });
+            let _ = tx.send(Msg::Finished);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Download YouTube / YouTube Music links (songs or playlists) as MP3 with yt-dlp.
+    /// Each finished file is added to the list; when all are done they are cut automatically.
+    fn spawn_download(&mut self, ctx: &egui::Context) {
+        let urls: Vec<String> = self
+            .url_input
+            .split_whitespace()
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .map(String::from)
+            .collect();
+        if urls.is_empty() {
+            self.status = "Paste one or more YouTube / YouTube Music links (https://…) first.".into();
+            return;
+        }
+        self.stop();
+        let dir = std::env::temp_dir().join("mp3clipper_downloads");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.status = format!("Cannot create download folder: {e}");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.job_errors.clear();
+        self.ok_count = 0;
+        self.busy = Some(Busy {
+            kind: JobKind::Download,
+            done: 0,
+            total: 0,
+        });
+        self.status = "Downloading…".into();
+        let playlist = self.dl_playlist;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let mut cmd = std::process::Command::new(ytdlp_path());
+            cmd.args([
+                "-x",
+                "--audio-format",
+                "mp3",
+                "--audio-quality",
+                "0",
+                "--embed-metadata",
+                "--embed-thumbnail",
+                "--convert-thumbnails",
+                "jpg",
+                "--ignore-errors",
+                "--no-warnings",
+                "--windows-filenames",
+                "--no-simulate",
+                "--print",
+                "after_move:filepath",
+                "-o",
+                "%(title).150B [%(id)s].%(ext)s",
+            ])
+            .arg("-P")
+            .arg(&dir)
+            .arg(if playlist { "--yes-playlist" } else { "--no-playlist" });
+            let ff = ffmpeg_path();
+            if ff.is_file() {
+                cmd.arg("--ffmpeg-location").arg(&ff);
+            }
+            cmd.arg("--").args(&urls);
+            cmd.env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+
+            match cmd.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = tx.send(Msg::DownloadErr(
+                        "yt-dlp not found. Install it (e.g. `winget install yt-dlp`) and make sure it is on PATH, or put yt-dlp.exe next to this program. ffmpeg is needed too".into(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::DownloadErr(format!("yt-dlp: {e}")));
+                }
+                Ok(mut child) => {
+                    let stderr = child.stderr.take();
+                    let err_thread = thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        if let Some(mut e) = stderr {
+                            let _ = e.read_to_end(&mut buf);
+                        }
+                        String::from_utf8_lossy(&buf).to_string()
+                    });
+                    if let Some(out) = child.stdout.take() {
+                        for line in BufReader::new(out).split(b'\n').flatten() {
+                            let line = String::from_utf8_lossy(&line).trim().to_string();
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let p = PathBuf::from(&line);
+                            if p.is_file() {
+                                let _ = tx.send(Msg::Downloaded(p));
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    let _ = child.wait();
+                    let err_text = err_thread.join().unwrap_or_default();
+                    let errs: Vec<&str> = err_text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| l.starts_with("ERROR"))
+                        .collect();
+                    if !errs.is_empty() {
+                        let mut msg = errs.iter().take(3).cloned().collect::<Vec<_>>().join(" | ");
+                        if errs.len() > 3 {
+                            msg.push_str(&format!(" (+{} more)", errs.len() - 3));
+                        }
+                        let _ = tx.send(Msg::DownloadErr(msg));
+                    }
+                }
+            }
             let _ = tx.send(Msg::Finished);
             ctx.request_repaint();
         });
@@ -1137,6 +1290,15 @@ impl App {
                         None => self.ok_count += 1,
                     }
                 }
+                Msg::Downloaded(p) => {
+                    if let Some(b) = &mut self.busy {
+                        b.done += 1;
+                    }
+                    self.ok_count += 1;
+                    self.add_paths(vec![p]);
+                    self.status = format!("Downloaded {} track(s)…", self.ok_count);
+                }
+                Msg::DownloadErr(e) => self.job_errors.push(e),
                 Msg::PlaylistOk(n) => self.playlist_count = Some(n),
                 Msg::PlaylistErr(e) => self.job_errors.push(e),
                 Msg::Finished => {
@@ -1165,6 +1327,12 @@ impl App {
                                 }
                             }
                             m
+                        }
+                        Some(JobKind::Download) => {
+                            if self.ok_count > 0 {
+                                self.pending_auto_cut = true;
+                            }
+                            format!("Downloaded {} track(s).", self.ok_count)
                         }
                         None => String::new(),
                     };
@@ -1541,6 +1709,7 @@ impl eframe::App for App {
         let mut do_clear = false;
         let mut do_cut = false;
         let mut do_export = false;
+        let mut do_download = false;
         let mut action: Option<Action> = None;
         let mut paction: Option<PlayerAction> = None;
 
@@ -1699,6 +1868,24 @@ impl eframe::App for App {
                     });
 
                     ui.add_space(4.0);
+                    card(ui, BORDER, |ui| {
+                        ui.label(RichText::new("YouTube / YouTube Music").strong());
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.url_input)
+                                .hint_text("Paste song or playlist links (one per line)…")
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.checkbox(&mut self.dl_playlist, "Download whole playlist");
+                        let bw = ui.available_width();
+                        if ui
+                            .add_sized([bw, 34.0], big_button("⬇  Download & cut", ACCENT))
+                            .clicked()
+                        {
+                            do_download = true;
+                        }
+                    });
+                    ui.add_space(4.0);
                     let w = ui.available_width();
                     if ui
                         .add_enabled_ui(has_entries, |ui| {
@@ -1724,6 +1911,7 @@ impl eframe::App for App {
                     let label = match b.kind {
                         JobKind::Cut => "Cutting",
                         JobKind::Export => "Exporting",
+                        JobKind::Download => "Downloading",
                     };
                     let frac = if b.total > 0 {
                         b.done as f32 / b.total as f32
@@ -1734,7 +1922,11 @@ impl eframe::App for App {
                         egui::ProgressBar::new(frac)
                             .fill(ACCENT)
                             .animate(true)
-                            .text(format!("{label} {}/{}", b.done, b.total)),
+                            .text(if b.total == 0 {
+                                format!("{label}… {} done", b.done)
+                            } else {
+                                format!("{label} {}/{}", b.done, b.total)
+                            }),
                     );
                 }
             });
@@ -1894,10 +2086,17 @@ impl eframe::App for App {
             self.status = "List cleared.".into();
         }
         if do_cut {
-            self.spawn_cut(ctx);
+            self.spawn_cut(ctx, false);
         }
         if do_export {
             self.spawn_export(ctx);
+        }
+        if do_download {
+            self.spawn_download(ctx);
+        }
+        if self.pending_auto_cut && self.busy.is_none() {
+            self.pending_auto_cut = false;
+            self.spawn_cut(ctx, true);
         }
         self.spawn_cover_loader(ctx);
     }
